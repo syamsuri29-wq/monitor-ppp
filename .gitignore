@@ -1,0 +1,5 @@
+node_modules
+.env
+vuescan.log
+rikudou.exe
+htdocs

@@ -1,0 +1,15 @@
+{
+  "name": "mikrotik-ppp-monitor",
+  "version": "1.0.0",
+  "description": "Web monitor koneksi PPP aktif MikroTik via REST API",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^4.19.2",
+    "node-routeros": "^1.6.8"
+  }
+}
