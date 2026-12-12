@@ -156,10 +156,7 @@
   <header>
     <h1>Monitor Koneksi PPP MikroTik</h1>
     <div class="bar">
-      <select id="router" class="router-select">
-        <option value="1">MikroTik 1 (us-3.hostddns.us:17409)</option>
-        <option value="2">MikroTik 2 (us-3.hostddns.us:17690)</option>
-      </select>
+      <select id="router" class="filter"></select>
       <span class="pill">Aktif: <b id="cOn">0</b></span>
       <span class="pill">Mati: <b id="cOff">0</b></span>
       <span class="pill">Update: <b id="cTime">-</b></span>
@@ -179,6 +176,11 @@
   </header>
 
   <div class="error" id="error"></div>
+  <div class="bar" style="margin-bottom:16px">
+    <button id="waBtn">Kirim WA (08155939416)</button>
+    <input id="waManual" class="filter" placeholder="No. teknisi (628...)" style="width:160px" />
+    <button id="waManualBtn">Kirim WA Manual</button>
+  </div>
   <div class="grid" id="grid"></div>
   <div class="empty" id="empty" style="display:none">Tidak ada data user PPP.</div>
 
@@ -193,6 +195,9 @@ const footer = document.getElementById("footer");
 
 let prevOn = new Map();
 let justOffline = new Map();
+let rows = [];
+let offline5min = [];
+let notified5 = new Set();
 const NEW_OFFLINE_MS = 90000;
 
 function parseUptime(s) {
@@ -216,6 +221,7 @@ function routerLabel(r) {
 }
 
 function render(data) {
+  offline5min = data.offline5min || [];
   errBox.style.display = "none";
   const active = data.active || [];
   const secret = data.secret || [];
@@ -224,7 +230,7 @@ function render(data) {
   const activeMap = new Map();
   active.forEach(a => activeMap.set(a.name, a));
 
-  const rows = secret.map(s => {
+  rows = secret.map(s => {
     const a = activeMap.get(s.name);
     const on = !!a;
     const ip = on ? (a.address || "-") : (s["remote-address"] || "-");
@@ -262,6 +268,7 @@ function render(data) {
   document.getElementById("cOn").textContent = cOn;
   document.getElementById("cOff").textContent = rows.length - cOn;
   document.getElementById("cTime").textContent = new Date().toLocaleTimeString();
+  console.log("render", "total", rows.length, "on", cOn, "filter", document.getElementById("filter").value);
   footer.textContent = `Router: ${routerLabel(router)} &middot; Refresh otomatis setiap 5 detik`;
 
   const filter = document.getElementById("filter").value;
@@ -308,20 +315,67 @@ async function load() {
   try {
     const router = routerSel.value;
     const res = await fetch(`/api/status?router=${router}`);
-    const data = await res.json();
+    const text = await res.text();
+    if (!text) throw new Error("Respon kosong dari server.");
+    let data;
+    try { data = JSON.parse(text); }
+    catch (e) { throw new Error("Respon bukan JSON."); }
     if (!res.ok) throw new Error(data.error || "Gagal menghubungi router");
     render(data);
+    // Auto-kirim WA untuk user offline >= 5 menit (sekali per user)
+    (data.offline5min || []).forEach(name => {
+      if (notified5.has(name)) return;
+      notified5.add(name);
+      const r = rows.find(x => x.name === name);
+      const msg = "User OFFLINE >=5 menit: " + name + (r ? " (IP " + r.ip + ")" : "");
+      window.open("https://wa.me/628155939416?text=" + encodeURIComponent(msg), "_blank");
+    });
   } catch (e) {
     errBox.textContent = "Error koneksi ke MikroTik: " + e.message;
     errBox.style.display = "block";
   }
 }
 
-document.getElementById("refresh").addEventListener("click", load);
+async function loadRouters() {
+  try {
+    const r = await fetch("/api/routers");
+    const list = await r.json();
+    const ar = await fetch("/api/active-router").then(x => x.json());
+    const sel = document.getElementById("router");
+    sel.innerHTML = list.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("");
+    sel.value = ar.id;
+  } catch (e) { /* ignore */ }
+}
+
+function buildWaMessage() {
+  const off = rows.filter(r => !r.on);
+  let msg = "Monitor PPP MikroTik - User OFFLINE (" + off.length + "):\n";
+  off.forEach(r => { msg += "- " + r.name + " (" + r.ip + ")\n"; });
+  if (!off.length) msg = "Semua user PPP ONLINE.";
+  return msg;
+}
+function openWa(num) {
+  const url = "https://wa.me/" + num + "?text=" + encodeURIComponent(buildWaMessage());
+  window.open(url, "_blank");
+}
+document.getElementById("waBtn").addEventListener("click", () => openWa("628155939416"));
+document.getElementById("waManualBtn").addEventListener("click", () => {
+  const n = document.getElementById("waManual").value.trim().replace(/^0/, "62");
+  if (n) openWa(n);
+});
 document.getElementById("filter").addEventListener("change", load);
 document.getElementById("sort").addEventListener("change", load);
-routerSel.addEventListener("change", load);
-load();
+document.getElementById("router").addEventListener("change", async (e) => {
+  try {
+    await fetch("/api/active-router", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: e.target.value }),
+    });
+  } catch (err) { /* ignore */ }
+  load();
+});
+(async () => { await loadRouters(); load(); })();
 setInterval(load, 5000);
 </script>
 </body>

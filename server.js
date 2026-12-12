@@ -4,154 +4,142 @@ const path = require("path");
 const { RouterOSAPI } = require("node-routeros");
 
 const app = express();
+app.use(express.json());
 
-const MIKROTIK_1 = {
-  host: process.env.MT1_HOST || process.env.MT_HOST || "us-3.hostddns.us",
-  port: parseInt(process.env.MT1_PORT || process.env.MT_PORT || "17409", 10),
-  user: process.env.MT1_USER || process.env.MT_USER || "gem1234",
-  pass: process.env.MT1_PASS || process.env.MT_PASS || "gem1234",
-};
+const ROUTERS = [
+  {
+    id: "r1",
+    name: "MikroTik 1 (us-3)",
+    type: "api",
+    host: process.env.MT_HOST || "us-3.hostddns.us",
+    port: parseInt(process.env.MT_PORT || "17409", 10),
+    user: process.env.MT_USER || "gem1234",
+    pass: process.env.MT_PASS || "gem1234",
+  },
+  {
+    id: "r2",
+    name: "MikroTik 2 (id-19)",
+    type: "rest",
+    host: "id-19.hostddns.us",
+    port: 15588,
+    user: "admin",
+    pass: "gem1234",
+  },
+];
 
-const MIKROTIK_2 = {
-  host: process.env.MT2_HOST || "us-3.hostddns.us",
-  port: parseInt(process.env.MT2_PORT || "17690", 10),
-  user: process.env.MT2_USER || "admin",
-  pass: process.env.MT2_PASS || "gem1234",
-};
+let activeRouterId = ROUTERS[0].id;
 
-function mtConfig(router) {
-  return router === "2" ? MIKROTIK_2 : MIKROTIK_1;
+const offlineSince = new Map();
+
+function trackOffline(active, secret) {
+  const activeNames = new Set((active || []).map((a) => a.name));
+  const allNames = new Set([
+    ...(active || []).map((a) => a.name),
+    ...(secret || []).map((s) => s.name),
+  ]);
+  const now = Date.now();
+  for (const name of allNames) {
+    if (activeNames.has(name)) {
+      offlineSince.delete(name);
+    } else {
+      if (!offlineSince.has(name)) offlineSince.set(name, now);
+    }
+  }
+  const offline5 = [];
+  for (const [name, ts] of offlineSince) {
+    if (now - ts >= 5 * 60 * 1000) offline5.push(name);
+  }
+  return offline5;
+}
+function resolveRouter(req) {
+  const id = (req.query && req.query.router) || activeRouterId;
+  return ROUTERS.find((r) => r.id === id) || ROUTERS[0];
+}
+function activeRouter() {
+  return ROUTERS.find((r) => r.id === activeRouterId) || ROUTERS[0];
 }
 
-async function mtGet(router, command) {
-  const cfg = mtConfig(router);
+async function apiFetch(router, command) {
   const client = new RouterOSAPI({
-    host: cfg.host,
-    port: cfg.port,
-    user: cfg.user,
-    password: cfg.pass,
+    host: router.host,
+    port: router.port,
+    user: router.user,
+    password: router.pass,
     timeout: 10,
   });
   client.on("error", () => {});
-
   try {
     await client.connect();
     const data = await client.write(command);
     await client.close();
     return data;
   } catch (e) {
-    try { await client.close(); } catch (_) {}
+    try {
+      await client.close();
+    } catch (_) {}
     if (e.message && e.message.includes("ECONNREFUSED")) {
-      throw new Error(`Tidak dapat menghubungi router ${cfg.host}:${cfg.port} (Connection Refused). Pastikan layanan api aktif & port terbuka.`);
+      throw new Error(`Tidak dapat menghubungi router ${router.host}:${router.port} (Connection Refused).`);
     }
     if (e.message && e.message.includes("cannot log in")) {
       throw new Error("Autentikasi gagal. Periksa user/password MikroTik.");
+    }
+    if (e.message && e.message.includes("Timed out")) {
+      throw new Error(`Timeout menghubungi router ${router.host}:${router.port}.`);
     }
     throw new Error(`MikroTik ${command} -> ${e.message}`);
   }
 }
 
-// Konfigurasi WhatsApp (Fonnte)
-const WA_NUMBER = process.env.WA_NUMBER || "08155939416";
-const FONNTE_TOKEN = process.env.FONNTE_TOKEN;
-const FONNTE_API_URL = process.env.FONNTE_API_URL || "https://api.fonnte.com/send";
-const WA_POLL_INTERVAL_MS = parseInt(process.env.WA_POLL_INTERVAL_MS || "30000", 10);
-
-async function sendWhatsApp(message) {
-  if (!FONNTE_TOKEN) {
-    console.log("[WA] FONNTE_TOKEN belum diatur, pesan tidak terkirim:", message);
-    return;
-  }
+async function restFetch(router, endpoint) {
+  const url = `http://${router.host}:${router.port}/rest/${endpoint}`;
+  const auth = "Basic " + Buffer.from(`${router.user}:${router.pass}`).toString("base64");
+  let res;
   try {
-    const payload = new URLSearchParams();
-    payload.append("target", WA_NUMBER);
-    payload.append("message", message);
-    payload.append("countryCode", "62"); // Indonesia
-
-    const res = await fetch(FONNTE_API_URL, {
-      method: "POST",
-      headers: {
-        "Authorization": FONNTE_TOKEN,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: payload,
-    });
-
-    const result = await res.json();
-    if (res.ok && result.status === true) {
-      console.log("[WA] Pesan terkirim ke", WA_NUMBER, "| Response:", result.message);
-    } else {
-      console.error("[WA] Gagal kirim:", result.reason || result.message || "Unknown error");
-    }
+    res = await fetch(url, { headers: { Authorization: auth } });
   } catch (e) {
-    console.error("[WA] Error mengirim pesan WhatsApp:", e.message);
+    throw new Error(`Tidak dapat menghubungi router ${router.host}:${router.port} (${e.message}).`);
   }
-}
-
-const previousActive = new Map();
-
-function getProp(item, ...keys) {
-  for (const key of keys) {
-    if (item[key] !== undefined) return item[key];
+  if (res.status === 401) throw new Error("Autentikasi gagal. Periksa user/password MikroTik.");
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`MikroTik ${endpoint} -> HTTP ${res.status} ${text}`);
   }
-  return "-";
+  return res.json();
 }
 
-function formatWaktu() {
-  return new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
-}
-
-async function checkConnectionChanges() {
-  try {
-    const active = await mtGet("1", "/ppp/active/print");
-    const current = new Map();
-
-    for (const item of active) {
-      const name = getProp(item, "name", "user", "username") || "-";
-      current.set(name, item);
-    }
-
-    for (const [name, item] of current) {
-      if (!previousActive.has(name)) {
-        const uptime = getProp(item, "uptime", "up-time") || "-";
-        const service = getProp(item, "service") || "-";
-        const caller = getProp(item, "caller", "caller-id", "callerId") || "-";
-        const address = getProp(item, "address", "remote-address") || "-";
-        await sendWhatsApp(
-          `*User Baru Aktif*\n` +
-          `Nama: ${name}\n` +
-          `Service: ${service}\n` +
-          `Caller-ID: ${caller}\n` +
-          `Address: ${address}\n` +
-          `Uptime: ${uptime}\n` +
-          `Waktu: ${formatWaktu()}`
-        );
-      }
-    }
-
-    for (const [name] of previousActive) {
-      if (!current.has(name)) {
-        await sendWhatsApp(
-          `*User Offline*\n` +
-          `Nama: ${name}\n` +
-          `Waktu: ${formatWaktu()}`
-        );
-      }
-    }
-
-    previousActive.clear();
-    for (const [k, v] of current) previousActive.set(k, v);
-  } catch (e) {
-    console.error("[WA] Gagal memeriksa perubahan koneksi:", e.message);
+async function routerFetch(router, kind) {
+  if (router.type === "rest") {
+    return restFetch(router, kind === "active" ? "ppp/active" : "ppp/secret");
   }
+  return apiFetch(router, kind === "active" ? "/ppp/active/print" : "/ppp/secret/print");
 }
 
+app.use((req, res, next) => {
+  res.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  next();
+});
 app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/api/routers", (req, res) => {
+  res.json(ROUTERS.map((r) => ({ id: r.id, name: r.name })));
+});
+
+app.get("/api/active-router", (req, res) => {
+  res.json({ id: activeRouterId });
+});
+
+app.post("/api/active-router", (req, res) => {
+  const id = req.body && req.body.id;
+  if (!ROUTERS.find((r) => r.id === id)) {
+    return res.status(400).json({ error: "Router tidak dikenal." });
+  }
+  activeRouterId = id;
+  res.json({ id: activeRouterId });
+});
 
 app.get("/api/ppp/active", async (req, res) => {
   try {
-    const router = req.query.router || "1";
-    res.json(await mtGet(router, "/ppp/active/print"));
+    res.json(await routerFetch(resolveRouter(req), "active"));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -159,8 +147,7 @@ app.get("/api/ppp/active", async (req, res) => {
 
 app.get("/api/ppp/secret", async (req, res) => {
   try {
-    const router = req.query.router || "1";
-    res.json(await mtGet(router, "/ppp/secret/print"));
+    res.json(await routerFetch(resolveRouter(req), "secret"));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -168,24 +155,20 @@ app.get("/api/ppp/secret", async (req, res) => {
 
 app.get("/api/status", async (req, res) => {
   try {
-    const router = req.query.router || "1";
+    const r = resolveRouter(req);
     const [active, secret] = await Promise.all([
-      mtGet(router, "/ppp/active/print"),
-      mtGet(router, "/ppp/secret/print"),
+      routerFetch(r, "active"),
+      routerFetch(r, "secret"),
     ]);
-    res.json({ active, secret, router });
+    const offline5min = trackOffline(active, secret);
+    res.json({ active, secret, router: r.id, offline5min });
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
 });
 
-setInterval(checkConnectionChanges, WA_POLL_INTERVAL_MS);
-checkConnectionChanges();
-
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`MikroTik PPP monitor http://localhost:${PORT}`);
-  console.log(`Router 1: ${MIKROTIK_1.host}:${MIKROTIK_1.port}`);
-  console.log(`Router 2: ${MIKROTIK_2.host}:${MIKROTIK_2.port}`);
-  console.log(`WhatsApp (Fonnte) notifikasi ke ${WA_NUMBER} (interval ${WA_POLL_INTERVAL_MS}ms)`);
+  console.log(`Active router: ${activeRouter().name}`);
 });

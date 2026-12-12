@@ -1,0 +1,27 @@
+# .htaccess - URL rewriting and security for InfinityFree
+RewriteEngine On
+
+# Hide lib and config files
+<FilesMatch "(config\.php|lib/.*\.php)$">
+    Order Allow,Deny
+    Deny from all
+</FilesMatch>
+
+# Optional: Pretty URLs (uncomment if needed)
+# RewriteRule ^api/(.*)$ api.php?action=$1 [QSA,L]
+# RewriteRule ^cron$ cron.php [QSA,L]
+
+# Security headers
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set X-XSS-Protection "1; mode=block"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# PHP settings (may not work on shared hosting)
+<IfModule mod_php.c>
+    php_value display_errors 0
+    php_value log_errors 1
+    php_value error_log "php_errors.log"
+</IfModule>
